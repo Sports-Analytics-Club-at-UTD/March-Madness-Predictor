@@ -223,6 +223,8 @@ def run_stage_combo_eval(args, root_dir: Path, py_exe: str) -> dict:
         cmd.append("--directional")
     if getattr(args, "stacking", False):
         cmd.append("--stacking")
+    if getattr(args, "stacking_mode", "equal") != "equal":
+        cmd.extend(["--stacking-mode", args.stacking_mode])
     print(f"Executing combinatorial search across all model combinations...")
     print(f"Command: {' '.join(cmd)}")
 
@@ -352,6 +354,8 @@ def run_stage_monte_carlo(args, root_dir: Path, py_exe: str) -> dict:
                 cmd.append("--portfolio")
             if getattr(args, "top_25", False) or str(getattr(args, "shap_rank", "1")).lower() == "all":
                 cmd.append("--top-25")
+            if getattr(args, "matchup_model", "ensemble") != "ensemble":
+                cmd.extend(["--matchup-model", args.matchup_model])
 
         print(f"Command: {' '.join(cmd)}")
         if args.dry_run:
@@ -524,6 +528,10 @@ def parse_arguments():
         "--stacking", action="store_true",
         help="Solve for optimal non-negative least squares (NNLS) stacking weights for each ensemble combination.",
     )
+    combo_group.add_argument(
+        "--stacking-mode", choices=["equal", "nnls", "ridge_oof"], default="equal",
+        help="Ensemble weighting mode for combo_eval.py: equal (default), nnls, or ridge_oof (walk-forward).",
+    )
 
     mc_group = parser.add_argument_group("Stage 3: Monte Carlo Options")
     mc_group.add_argument(
@@ -573,6 +581,10 @@ def parse_arguments():
     mc_group.add_argument(
         "--portfolio", action="store_true",
         help="SHAP mode: generate coordinated 3-bracket portfolio (Chalk, Leverage, Chaos Hedge) and evaluate joint pool win %%.",
+    )
+    mc_group.add_argument(
+        "--matchup-model", choices=["ensemble", "logistic"], default="ensemble",
+        help="SHAP mode: pairwise matchup model ('ensemble' = standardized Logistic + Ridge Margin CDF; 'logistic' = legacy).",
     )
     mc_group.add_argument(
         "--mc-output-dir", type=Path, default=Path("model_outputs/monte_carlo"),

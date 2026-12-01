@@ -27,10 +27,11 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
+from scipy.optimize import minimize_scalar
 from scipy.special import expit
-from scipy.stats import spearmanr
+from scipy.stats import norm, spearmanr
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import brier_score_loss, log_loss
 from sklearn.preprocessing import StandardScaler
 
@@ -353,11 +354,11 @@ def apply_isotonic_calibration(table, calibrators):
 # ---------------------------------------------------------------------------
 # Pairwise Matchup Model & 63-Game Bracket-Tree Simulator
 # ---------------------------------------------------------------------------
-def build_matchup_training_data(seasons, data_dir, history, exclude_season):
+def build_matchup_training_data(seasons, data_dir, history, exclude_season, return_margins=False):
     """Build symmetric pairwise game dataset with Four Factors & stylistic clash differentials."""
     score_lookup = {(int(r['season']), r['team']): float(r['ensemble_score'])
                     for _, r in history.iterrows()}
-    X_rows, y_rows, season_labels = [], [], []
+    X_rows, y_rows, season_labels, margin_rows = [], [], [], []
     for s in seasons:
         if s == exclude_season:
             continue
@@ -367,6 +368,7 @@ def build_matchup_training_data(seasons, data_dir, history, exclude_season):
         seeds = extract_team_seeds(df_games)
         feats_df = get_cached_season_features(data_dir, s)
         feats_idx = feats_df.set_index('team') if not feats_df.empty and 'team' in feats_df.columns else pd.DataFrame()
+        has_points = {'homePoints', 'awayPoints'}.issubset(df_games.columns)
 
         for _, g in df_games.iterrows():
             h, a, w = g['homeTeam'], g['awayTeam'], g['Actual_Winner']
@@ -409,33 +411,129 @@ def build_matchup_training_data(seasons, data_dir, history, exclude_season):
 
             feats_vector = [dz, dseed, d_net, d_tov, d_reb, d_rot, d_efg]
             h_won = 1 if w == h else 0
+            margin_val = np.nan
+            if has_points:
+                try:
+                    hp = float(g['homePoints'])
+                    ap = float(g['awayPoints'])
+                    if np.isfinite(hp) and np.isfinite(ap):
+                        margin_val = hp - ap
+                except (TypeError, ValueError):
+                    margin_val = np.nan
+
             # Exact antisymmetry
             X_rows.append(feats_vector)
             y_rows.append(h_won)
             season_labels.append(s)
+            margin_rows.append(margin_val)
             X_rows.append([-x for x in feats_vector])
             y_rows.append(1 - h_won)
             season_labels.append(s)
-    return np.asarray(X_rows, dtype=float), np.asarray(y_rows, dtype=int), np.asarray(season_labels, dtype=int)
+            margin_rows.append(-margin_val if np.isfinite(margin_val) else np.nan)
+    X_arr = np.asarray(X_rows, dtype=float)
+    y_arr = np.asarray(y_rows, dtype=int)
+    s_arr = np.asarray(season_labels, dtype=int)
+    if return_margins:
+        return X_arr, y_arr, s_arr, np.asarray(margin_rows, dtype=float)
+    return X_arr, y_arr, s_arr
 
 
-def fit_matchup_model(seasons, data_dir, history, target_season):
-    """Fit logistic matchup model on seasons != target and evaluate out-of-fold Log-Loss & Brier."""
-    X, y, s_labels = build_matchup_training_data(seasons, data_dir, history, exclude_season=target_season)
+def _fit_normal_sigma(margins: np.ndarray, y: np.ndarray) -> float:
+    """Maximum-likelihood sigma for P(win) = Phi(margin / sigma) bounded in [3, 30]."""
+    def nll(s):
+        p = np.clip(norm.cdf(margins / s), 1e-6, 1 - 1e-6)
+        return -np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))
+    return float(minimize_scalar(nll, bounds=(3.0, 30.0), method='bounded').x)
+
+
+class EnsembleMatchupModel:
+    """Antisymmetric pairwise matchup ensemble blending standardized L2 Logistic + Ridge Margin Normal CDF."""
+
+    def __init__(self, C: float = 0.1, ridge_alpha: float = 200.0, logit_weight: float = 0.8):
+        self.C = C
+        self.ridge_alpha = ridge_alpha
+        self.logit_weight = logit_weight
+        self.scaler = StandardScaler(with_mean=False)
+        self.logit_model = LogisticRegression(fit_intercept=False, C=C, max_iter=1000)
+        self.ridge_model = None
+        self.sigma = 11.0
+        self.coef_ = None
+        self.n_features_in_ = 0
+
+    def fit(self, X: np.ndarray, y: np.ndarray, margins: np.ndarray = None, season_labels: np.ndarray = None):
+        Xs = self.scaler.fit_transform(X)
+        self.n_features_in_ = X.shape[1]
+        self.logit_model.fit(Xs, y)
+        self.coef_ = self.logit_model.coef_
+
+        if margins is not None:
+            valid = np.isfinite(margins)
+            if valid.mean() >= 0.5 and valid.sum() >= 20:
+                Xv, yv, mv = Xs[valid], y[valid], margins[valid]
+                sv = season_labels[valid] if season_labels is not None else None
+                if sv is not None and len(np.unique(sv)) >= 3:
+                    oof_m = np.zeros(len(Xv), dtype=float)
+                    for s in np.unique(sv):
+                        m_mask = sv == s
+                        if (~m_mask).sum() >= 10:
+                            r_fold = Ridge(alpha=self.ridge_alpha, fit_intercept=False)
+                            r_fold.fit(Xv[~m_mask], mv[~m_mask])
+                            oof_m[m_mask] = r_fold.predict(Xv[m_mask])
+                    self.sigma = _fit_normal_sigma(oof_m, yv)
+                else:
+                    r_tmp = Ridge(alpha=self.ridge_alpha, fit_intercept=False).fit(Xv, mv)
+                    self.sigma = _fit_normal_sigma(r_tmp.predict(Xv), yv)
+                self.ridge_model = Ridge(alpha=self.ridge_alpha, fit_intercept=False).fit(Xv, mv)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        Xs = self.scaler.transform(X)
+        p1 = np.clip(self.logit_model.predict_proba(Xs)[:, 1], 1e-6, 1.0 - 1e-6)
+        if self.ridge_model is None:
+            return np.column_stack([1.0 - p1, p1])
+        m_hat = self.ridge_model.predict(Xs)
+        p2 = np.clip(norm.cdf(m_hat / self.sigma), 1e-6, 1.0 - 1e-6)
+        l1 = np.log(p1 / (1.0 - p1))
+        l2 = np.log(p2 / (1.0 - p2))
+        p_blend = expit(self.logit_weight * l1 + (1.0 - self.logit_weight) * l2)
+        return np.column_stack([1.0 - p_blend, p_blend])
+
+
+def _make_matchup_model(model_type: str = 'ensemble'):
+    if model_type == 'logistic':
+        return LogisticRegression(fit_intercept=False, C=1.0)
+    if model_type == 'ensemble':
+        return EnsembleMatchupModel(C=0.1, ridge_alpha=200.0, logit_weight=0.8)
+    raise ValueError(f"Unsupported matchup model_type: {model_type}")
+
+
+def fit_matchup_model(seasons, data_dir, history, target_season, model_type='ensemble', walk_forward=False):
+    """Fit pairwise matchup model on seasons != target and evaluate out-of-fold Log-Loss & Brier."""
+    X, y, s_labels, margins = build_matchup_training_data(
+        seasons, data_dir, history, exclude_season=target_season, return_margins=True
+    )
     if len(X) < 20:
         return None, {}
-    model = LogisticRegression(fit_intercept=False, C=1.0)
-    model.fit(X, y)
+
+    model = _make_matchup_model(model_type)
+    if isinstance(model, EnsembleMatchupModel):
+        model.fit(X, y, margins=margins, season_labels=s_labels)
+    else:
+        model.fit(X, y)
 
     # Evaluate out-of-fold log-loss, Brier score, and accuracy across historical seasons
     unique_s = sorted(np.unique(s_labels))
     oof_probs, oof_true = [], []
     for s in unique_s:
         mask = s_labels == s
-        if mask.sum() == 0 or (~mask).sum() < 20:
+        tr_mask = (s_labels < s) if walk_forward else (~mask)
+        if mask.sum() == 0 or tr_mask.sum() < 20:
             continue
-        m_fold = LogisticRegression(fit_intercept=False, C=1.0)
-        m_fold.fit(X[~mask], y[~mask])
+        m_fold = _make_matchup_model(model_type)
+        if isinstance(m_fold, EnsembleMatchupModel):
+            m_fold.fit(X[tr_mask], y[tr_mask], margins=margins[tr_mask], season_labels=s_labels[tr_mask])
+        else:
+            m_fold.fit(X[tr_mask], y[tr_mask])
         p = m_fold.predict_proba(X[mask])[:, 1]
         oof_probs.extend(p)
         oof_true.extend(y[mask])
@@ -444,6 +542,8 @@ def fit_matchup_model(seasons, data_dir, history, target_season):
     # Deduplicate symmetric pairs (take every 2nd row = original games)
     orig_probs, orig_true = oof_probs[::2], oof_true[::2]
     diagnostics = {
+        'model_type': model_type,
+        'walk_forward_eval': bool(walk_forward),
         'games_evaluated': int(len(orig_true)),
         'oof_log_loss': float(log_loss(orig_true, orig_probs)),
         'oof_brier_score': float(brier_score_loss(orig_true, orig_probs)),
@@ -456,6 +556,9 @@ def fit_matchup_model(seasons, data_dir, history, target_season):
         'coef_rotation_diff': float(model.coef_[0][5]) if model.coef_.shape[1] > 5 else 0.0,
         'coef_efg_clash': float(model.coef_[0][6]) if model.coef_.shape[1] > 6 else 0.0,
     }
+    if isinstance(model, EnsembleMatchupModel):
+        diagnostics['margin_sigma'] = float(model.sigma)
+        diagnostics['has_ridge_margin'] = bool(model.ridge_model is not None)
     return model, diagnostics
 
 
@@ -536,14 +639,29 @@ def build_pairwise_prob_matrix(teams64, score_map, seeds, matchup_model, season=
                 d_efg = ((off_efg[:, None] - def_efg[None, :]) - (off_efg[None, :] - def_efg[:, None])) / 10.0
 
                 feature_matrices = [dz, dseed, d_net, d_tov, d_reb, d_rot, d_efg]
+                if isinstance(matchup_model, EnsembleMatchupModel):
+                    X_flat = np.column_stack([m.ravel() for m in feature_matrices[:matchup_model.n_features_in_]])
+                    P = matchup_model.predict_proba(X_flat)[:, 1].reshape(n, n)
+                    np.fill_diagonal(P, 0.5)
+                    return P
                 logits = np.zeros((n, n), dtype=float)
                 for k, w_k in enumerate(matchup_model.coef_[0]):
                     if k < len(feature_matrices):
                         logits += w_k * feature_matrices[k]
             else:
+                if isinstance(matchup_model, EnsembleMatchupModel):
+                    X_flat = np.column_stack([dz.ravel(), dseed.ravel()] + [np.zeros(n * n)] * max(0, matchup_model.n_features_in_ - 2))
+                    P = matchup_model.predict_proba(X_flat[:, :matchup_model.n_features_in_])[:, 1].reshape(n, n)
+                    np.fill_diagonal(P, 0.5)
+                    return P
                 w_z, w_s = matchup_model.coef_[0][:2]
                 logits = w_z * dz + w_s * dseed
         else:
+            if isinstance(matchup_model, EnsembleMatchupModel):
+                X_flat = np.column_stack([dz.ravel(), dseed.ravel()])
+                P = matchup_model.predict_proba(X_flat)[:, 1].reshape(n, n)
+                np.fill_diagonal(P, 0.5)
+                return P
             w_z, w_s = matchup_model.coef_[0][:2]
             logits = w_z * dz + w_s * dseed
     else:

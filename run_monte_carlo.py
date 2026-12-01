@@ -46,6 +46,8 @@ def main():
                         help="SHAP mode: simulate and optimize brackets for all 25 top performing ensembles.")
     parser.add_argument("--portfolio", action="store_true",
                         help="SHAP mode: generate coordinated 3-bracket portfolio (Chalk, Leverage, Chaos Hedge) and evaluate joint pool win %%.")
+    parser.add_argument("--matchup-model", choices=["ensemble", "logistic"], default="ensemble",
+                        help="SHAP mode: pairwise matchup model ('ensemble' = standardized Logistic + Ridge Margin CDF; 'logistic' = legacy).")
     args = parser.parse_args()
     if args.bundle is None:
         run_shap(args, parser)
@@ -136,7 +138,10 @@ def _simulate_shap_season(history, scores, season, field, actual_wins, args,
     # Fit out-of-fold pairwise matchup model & simulate 63-game bracket tree
     matchup_model, matchup_diag = (None, {})
     if all_seasons is not None:
-        matchup_model, matchup_diag = smc.fit_matchup_model(all_seasons, args.data_dir, history, season)
+        matchup_model, matchup_diag = smc.fit_matchup_model(
+            all_seasons, args.data_dir, history, season,
+            model_type=getattr(args, "matchup_model", "ensemble"),
+        )
     tree_res = smc.run_bracket_tree_simulation(
         season, args.data_dir, baselines, matchup_model,
         n_simulations=args.n_simulations, seed=args.seed,

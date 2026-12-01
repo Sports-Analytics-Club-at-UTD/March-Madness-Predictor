@@ -298,6 +298,45 @@ def compute_stacking_weights(combo, master_scores, actual_team_wins):
         return w / w.sum()
     return np.ones(len(combo)) / len(combo)
 
+
+def compute_ridge_oof_weights(combo, master_scores, actual_team_wins, target_year, lam: float = 10.0):
+    """Solve for walk-forward ridge-regularized simplex weights using ONLY seasons < target_year."""
+    from scipy.optimize import minimize
+    k = len(combo)
+    uniform = np.ones(k, dtype=float) / k
+    X_rows, y_rows = [], []
+    for year, wins_dict in actual_team_wins.items():
+        if int(year) >= int(target_year):
+            continue
+        if year not in master_scores:
+            continue
+        if not all(m in master_scores[year] for m in combo):
+            continue
+        for team, tw in wins_dict.items():
+            if all(team in master_scores[year][m] for m in combo):
+                X_rows.append([master_scores[year][m][team] for m in combo])
+                y_rows.append(float(tw))
+    if len(X_rows) < max(k, 10):
+        return uniform
+    X = np.asarray(X_rows, dtype=float)
+    y = np.asarray(y_rows, dtype=float)
+
+    def obj(w):
+        resid = X @ w - y
+        return float(np.mean(resid ** 2) + (lam / len(y)) * np.sum((w - uniform) ** 2))
+
+    res = minimize(
+        obj,
+        uniform,
+        bounds=[(0.0, 1.0)] * k,
+        constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
+        method="SLSQP",
+    )
+    if res.success and np.isfinite(res.x).all() and res.x.sum() > 0:
+        w = np.clip(res.x, 0.0, 1.0)
+        return w / w.sum()
+    return uniform
+
 def simulate_blind_bracket(df_games, ensemble_scores):
     """Simulates 63-game single-elimination bracket using pre-cached structure for 1000x speedup."""
     parsed = get_bracket_structure(df_games)
@@ -401,9 +440,14 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="Multi-Objective Combinatorial Ensemble Evaluator")
     parser.add_argument("--directional", action="store_true", help="Apply directional polarity to feature weights (invert opponent stats, turnovers, fouls)")
     parser.add_argument("--stacking", action="store_true", help="Solve for optimal non-negative least squares stacking weights for each ensemble combination.")
+    parser.add_argument("--stacking-mode", choices=["equal", "nnls", "ridge_oof"], default="equal",
+                        help="Ensemble weighting mode: equal (default), nnls (in-sample), or ridge_oof (strict walk-forward).")
     parsed_args, _ = parser.parse_known_args(args)
     use_directional = parsed_args.directional
-    use_stacking = parsed_args.stacking
+    stacking_mode = parsed_args.stacking_mode
+    if parsed_args.stacking and stacking_mode == "equal":
+        stacking_mode = "nnls"
+    use_stacking = stacking_mode != "equal"
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(script_dir) if os.path.basename(script_dir) == "models" else script_dir
@@ -542,8 +586,11 @@ def main(args=None):
         combo_correct = 0
         combo_total = 0
         combo_yearly_acc = []
-        if use_stacking:
+        if stacking_mode == "nnls":
             weights = compute_stacking_weights(combo, master_scores, actual_team_wins)
+        elif stacking_mode == "ridge_oof":
+            max_yr = max(master_scores.keys()) if master_scores else 2025
+            weights = compute_ridge_oof_weights(combo, master_scores, actual_team_wins, max_yr + 1)
         else:
             weights = np.ones(len(combo)) / len(combo)
         
@@ -555,6 +602,11 @@ def main(args=None):
             if not all(m in master_scores[year] for m in combo): continue
             parsed_bracket = get_bracket_structure(df_games)
             if not parsed_bracket: continue
+            year_weights = (
+                compute_ridge_oof_weights(combo, master_scores, actual_team_wins, year)
+                if stacking_mode == "ridge_oof"
+                else weights
+            )
                 
             correct_this_year = 0
             total_this_year = 0
@@ -569,8 +621,8 @@ def main(args=None):
                         break
                 if missing: continue
                 
-                home_ensemble_score = float(sum(w * master_scores[year][m][home] for w, m in zip(weights, combo)))
-                away_ensemble_score = float(sum(w * master_scores[year][m][away] for w, m in zip(weights, combo)))
+                home_ensemble_score = float(sum(w * master_scores[year][m][home] for w, m in zip(year_weights, combo)))
+                away_ensemble_score = float(sum(w * master_scores[year][m][away] for w, m in zip(year_weights, combo)))
                 
                 diff = abs(home_ensemble_score - away_ensemble_score)
                 game_conf = float(1.0 / (1.0 + np.exp(-0.85 * diff)))
@@ -590,7 +642,7 @@ def main(args=None):
                         break
                 if not missing:
                     y_true.append(true_wins)
-                    y_pred.append(float(sum(w * master_scores[year][m][team] for w, m in zip(weights, combo))))
+                    y_pred.append(float(sum(w * master_scores[year][m][team] for w, m in zip(year_weights, combo))))
             
             ndcg_val = 0.0
             spearman_corr = 0.0
@@ -612,7 +664,7 @@ def main(args=None):
                         missing = True
                         break
                 if not missing:
-                    combined_team_scores[team] = float(sum(w * master_scores[year][m][team] for w, m in zip(weights, combo)))
+                    combined_team_scores[team] = float(sum(w * master_scores[year][m][team] for w, m in zip(year_weights, combo)))
                     
             blind_error, bracket_conf, blind_game_conf, expected_pts = simulate_blind_bracket(df_games, combined_team_scores)
             mean_game_conf = float(np.mean(h2h_confidences)) if h2h_confidences else blind_game_conf
