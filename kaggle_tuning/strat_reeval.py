@@ -33,7 +33,7 @@ from scipy.stats import norm
 
 from . import features as F
 
-MODELS = ("strat_hedge", "strat_stack", "xgb_normal", "xgb_binary")
+MODELS = ("strat_hedge", "strat_stack", "xgb_normal", "xgb_binary", "lgb_normal")
 HIST = [2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2024]
 _MEMO: dict[str, np.ndarray] = {}
 
@@ -109,10 +109,21 @@ def combine(cfg: dict, g: str, year: int, table) -> np.ndarray:
     return 1 / (1 + np.exp(-target @ b))
 
 
+def _merge_extra_tables(cfg: dict, g: str, table):
+    if cfg.get("team_ratings"):
+        from .research.team_ratings import rating_table
+        table = table.merge(rating_table(g), on=["Season", "TeamID"], how="left")
+    if g == "M" and cfg.get("mens_features"):
+        from .mens_features import extra_table
+        table = table.merge(extra_table(), on=["Season", "TeamID"], how="left")
+    return table
+
+
 def xgb_member(cfg: dict, g: str, year: int, table) -> np.ndarray:
     import xgboost as xgb
     from .backtest import test_pairs
 
+    table = _merge_extra_tables(cfg, g, table)
     feats = cfg[g]
     tr = F.tourney_games(g)
     tr = tr[(tr.Season < year) & (tr.Season >= cfg.get("start_" + g, 2003 if g == "M" else 2010))]
@@ -151,9 +162,53 @@ def fit_sigma(margin, y) -> float:
     return float(minimize_scalar(nll, bounds=(3, 30), method="bounded").x)
 
 
+def lgb_member(cfg: dict, g: str, year: int, table) -> np.ndarray:
+    """LightGBM margin regressor + season-OOF Normal-CDF calibration, symmetric in T1/T2."""
+    import lightgbm as lgb
+    from .backtest import test_pairs
+
+    table = _merge_extra_tables(cfg, g, table)
+    feats = cfg[g]
+    tr = F.tourney_games(g)
+    tr = tr[(tr.Season < year) & (tr.Season >= cfg.get("start_" + g, 2003 if g == "M" else 2010))]
+    tr = F.matchup_frame(tr, table, feats)
+    te = test_pairs(g, year)[["Season", "T1", "T2"]]
+    cols = [f"diff_{f}" for f in feats]
+    Xtr = tr[cols].fillna(0).values
+    Xf = F.matchup_frame(te, table, feats)[cols].fillna(0).values
+    Xr = F.matchup_frame(te.rename(columns={"T1": "T2", "T2": "T1"}), table, feats)[cols].fillna(0).values
+    y = (tr.margin > 0).astype(float).values
+    params = dict(
+        objective="regression",
+        max_depth=2,
+        num_leaves=4,
+        learning_rate=0.03,
+        n_estimators=150,
+        min_child_samples=30,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        reg_lambda=5.0,
+        random_state=42,
+        n_jobs=1,
+        verbose=-1,
+    )
+    params.update(cfg.get("lgb", {}))
+    oof = np.zeros(len(tr))
+    for s in tr.Season.unique():
+        mask = tr.Season.values == s
+        oof[mask] = lgb.LGBMRegressor(**params).fit(Xtr[~mask], tr.margin.values[~mask]).predict(Xtr[mask])
+    sigma = fit_sigma(oof, y)
+    mdl = lgb.LGBMRegressor(**params).fit(Xtr, tr.margin.values)
+    pf, pr = norm.cdf(mdl.predict(Xf) / sigma), norm.cdf(mdl.predict(Xr) / sigma)
+    return np.clip((pf + 1 - pr) / 2, 0.01, 0.99)
+
+
 def predict(cfg: dict, g: str, year: int, table) -> np.ndarray:
     if cfg["model"] in ("strat_hedge", "strat_stack"):
         return combine(cfg, g, year, table)
+    if cfg["model"] == "lgb_normal":
+        return lgb_member(cfg, g, year, table)
     return xgb_member(cfg, g, year, table)
 
 

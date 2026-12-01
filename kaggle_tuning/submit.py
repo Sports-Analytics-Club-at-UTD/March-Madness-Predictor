@@ -27,9 +27,15 @@ import pandas as pd
 from . import backtest as B
 from . import features as F
 from . import market as MK
-from .configs.women_recommended import RECOMMENDED
+from .configs.optimized import CONFIGS as OPT_CONFIGS, OPTIMIZED, SHRUNK, WOMEN_RECOMMENDED
 
-CONFIGS = {"recommended": RECOMMENDED, "model_only": {**RECOMMENDED, "market_w": {}}}
+CONFIGS = {
+    "optimized": OPTIMIZED,
+    "shrunk": SHRUNK,
+    "women_recommended": WOMEN_RECOMMENDED,
+    "recommended": OPTIMIZED,
+    "model_only": {**OPTIMIZED, "market_w": {}},
+}
 ID_RE = re.compile(r"^\d{4}_\d{4}_\d{4}$")
 
 
@@ -128,12 +134,15 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sample", type=Path, help="default: $MANIA_DATA/SampleSubmissionStage2.csv")
     ap.add_argument("--market", type=Path, help="pre-deadline market odds in submission format (default: market.PATHS)")
+    ap.add_argument("--config", choices=["optimized", "shrunk", "women_recommended"], default="optimized",
+                    help="Model configuration to fit (default: optimized; shrunk/women_recommended are fallbacks)")
     ap.add_argument("--model-only", action="store_true", help="no market odds (use if odds are ruled out)")
     ap.add_argument("--score", type=Path, help="solution CSV (ID, Pred = outcome) to score against afterwards")
     a = ap.parse_args(argv)
 
-    name = "model_only" if a.model_only else "recommended"
-    cfg = CONFIGS[name]
+    base_cfg = OPT_CONFIGS[a.config]
+    name = f"{a.config}_model_only" if a.model_only else a.config
+    cfg = {**base_cfg, "market_w": {}} if a.model_only else base_cfg
     sample_path = a.sample or F.DATA / "SampleSubmissionStage2.csv"
     sample = pd.read_csv(sample_path)
     if not sample.ID.str.startswith(f"{a.season}_").all():
@@ -159,7 +168,7 @@ def main(argv=None):
     prov = {
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "season": a.season, "config_name": name, "config": cfg,
-        "config_source": "kaggle_tuning/configs/women_recommended.py (men: configs/final.py)",
+        "config_source": f"kaggle_tuning/configs/optimized.py ({a.config})",
         "data_cutoff": f"regular season DayNum <= 132, Massey RankingDayNum <= 133, NCAA results seasons < {a.season}"
                        + ("; market odds as given (must predate the submission deadline)" if market_path else ""),
         "rows": len(written), "counts": counts,
